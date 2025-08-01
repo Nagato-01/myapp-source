@@ -1,0 +1,139 @@
+name: GitOps CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/myapp
+  GITOPS_REPO: ${{ github.repository_owner }}/myapp-gitops
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest requests
+
+      - name: Run Tests
+        run: |
+          # Test basique de l'app
+          python -c "
+          import sys
+          sys.path.append('.')
+          from app import app
+          with app.test_client() as client:
+              response = client.get('/')
+              assert response.status_code == 200
+              print('✅ Tests passed')
+          "
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and Push Docker Image
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ github.sha }}
+            BUILD_NUMBER=${{ github.run_number }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  update-gitops:
+    needs: build-and-deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout GitOps Repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          token: ${{ secrets.GITOPS_TOKEN }}
+          path: gitops
+
+      - name: Update Image Tag
+        run: |
+          cd gitops
+          
+          # Extract the SHA-based tag
+          IMAGE_TAG="${{ github.sha }}"
+          FULL_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main-${IMAGE_TAG}"
+          
+          echo "Updating image to: $FULL_IMAGE"
+          
+          # Update deployment.yaml
+          sed -i "s|image: .*/${{ github.repository }}/myapp:.*|image: $FULL_IMAGE|g" deployment.yaml
+          
+          # Update kustomization.yaml if exists
+          if [ -f kustomization.yaml ]; then
+            sed -i "s|newTag: .*|newTag: main-${IMAGE_TAG}|g" kustomization.yaml
+          fi
+
+      - name: Commit and Push Changes
+        run: |
+          cd gitops
+          git config user.name "GitOps Bot"
+          git config user.email "gitops-bot@github-actions.local"
+          
+          git add .
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "🚀 Deploy ${{ github.repository }}@${{ github.sha }}
+            
+            - Image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main-${{ github.sha }}
+            - Commit: ${{ github.sha }}
+            - Author: ${{ github.actor }}
+            - Workflow: ${{ github.run_id }}"
+            
+            git push origin main
+          fi
